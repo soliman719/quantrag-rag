@@ -8,37 +8,72 @@ My part was the retrieval pipeline, and I produced the team's presentation and r
 
 # QuantRAG
 
-**Milestone 1** — a minimal, working MCP server that exposes an LLM (hosted on
-OpenRouter) to any MCP-compatible client.
+QuantRAG answers questions about quantitative finance from a curated
+knowledge base and cites the passages the answer was built from. Retrieval and
+answering live in one pipeline, `quantrag.service.RagService`, which two
+transports share: an MCP server exposing the tools `ask_quant_question` and
+`search_quant_kb`, and a FastAPI app exposing `POST /ask`, `POST /search` and
+`GET /health`, with the MCP endpoint mounted at `/mcp`. When `QUANTRAG_API_KEYS`
+is set, `/ask`, `/search` and `/mcp` require an `X-API-Key`.
 
-The server exposes exactly one tool, `ask_quant_question`, which forwards a
-question to the configured OpenRouter model and returns the model's answer.
-This is the foundation for the future cloud-hosted Quantitative Finance RAG
-service; RAG, embeddings, vector storage, auth and deployment are **not** part
-of this milestone.
+Retrieval runs in three modes over the chunk corpus: BM25, vector search by
+cosine similarity, and a hybrid that min-max normalises both candidate pools
+and fuses them with one `alpha` weight. The BM25 side tokenises with an
+awareness of mathematical notation, so symbols and expressions survive as
+searchable tokens. Every result carries the chunk's title, section and source
+URL, which is what the answer prompt uses to cite it.
+
+Embeddings come either from OpenRouter's `/embeddings` API or from a
+deterministic offline TF-IDF embedder. The repository ships a prebuilt index in
+`data/index` (377 chunks, local TF-IDF, 6809 dimensions), so the service starts
+without embedding anything.
+
+The knowledge base is built offline by `quantrag.ingest` from two source CSVs
+plus manually downloaded PDFs, recording a reason code for every source it
+skips. Retrieval quality is scored by `scripts/evaluate_retrieval.py` against
+ground truth derived from per-query content rules, never from retriever output.
+
+`Dockerfile` builds a two-stage image containing the prebuilt index and runs the
+REST app as a non-root user.
 
 ---
 
 ## Architecture
 
+Both transports are thin: they parse the request and hand it to the same
+`RagService`, so `/ask` and `ask_quant_question` cannot drift apart.
+
 ```
-MCP client  ──stdio──▶  quantrag.server  ──▶  quantrag.openrouter  ──HTTPS──▶  OpenRouter
- (tools/list,            (FastMCP tool           (httpx, Chat
-  tools/call)             ask_quant_question)      Completions API)
+MCP client  --stdio / streamable-http-->  quantrag.server  --+
+                                                             +--> quantrag.service.RagService
+HTTP client ---------X-API-Key-------->  quantrag.api     --+          |
+                                                                       +--> quantrag.hybrid_retriever --> data/index
+                                                                       +--> quantrag.rag --> quantrag.providers --> OpenRouter
 ```
 
 | Module | Responsibility |
 |---|---|
-| `src/quantrag/config.py` | Reads `OPENROUTER_*` environment variables (plus `.env` for local dev) into a validated, frozen `Settings` object. |
-| `src/quantrag/openrouter.py` | All HTTP logic: request building, auth header, error/timeout/rate-limit/malformed-response handling. Knows nothing about MCP. |
-| `src/quantrag/errors.py` | Exception hierarchy (`ConfigurationError`, `Upstream*Error`, …) plus a `redact()` helper so credentials never reach an error message. |
-| `src/quantrag/server.py` | FastMCP server, the `ask_quant_question` tool, logging setup and the stdio entry point. |
+| `src/quantrag/config.py` | Environment variables and `.env` into validated, frozen settings for retrieval, answering and auth. |
+| `src/quantrag/service.py` | `RagService`: picks the retrieval mode, fuses the candidate pools, builds the prompt and returns the answer with its sources. |
+| `src/quantrag/server.py` | FastMCP server with the two tools; stdio by default, `--transport streamable-http` for HTTP. |
+| `src/quantrag/api.py` | FastAPI app: `/health`, `/ask`, `/search`, the MCP app mounted at `/mcp`, and `X-API-Key` validation. |
+| `src/quantrag/hybrid_retriever.py` | Vector, BM25 and hybrid search over the chunk corpus, with metadata filters and deterministic ordering. |
+| `src/quantrag/bm25.py` | BM25 index and scoring. |
+| `src/quantrag/retriever.py` | `Chunk`, `InMemoryVectorStore`, cosine search, `chunks.jsonl` loading. |
+| `src/quantrag/embeddings.py` | OpenRouter `/embeddings` client. |
+| `src/quantrag/local_embeddings.py` | Offline TF-IDF embedder, selected only by name. |
+| `src/quantrag/index_build.py` | Builds `data/index` from a `chunks.jsonl`. |
+| `src/quantrag/rag.py` | Prompt construction, grounding and citation mapping. |
+| `src/quantrag/context.py` | The `title / section` header prepended to a chunk at index time. |
+| `src/quantrag/formula.py` | Formula-aware tokenisation and normalisation. |
+| `src/quantrag/evaluation.py` | Relevance rules, ground-truth derivation and ranking metrics. |
+| `src/quantrag/providers/` | LLM provider interface and factory. |
+| `src/quantrag/openrouter.py`, `src/quantrag/errors.py` | HTTP client; error hierarchy plus `redact()` so credentials never reach a message. |
+| `src/quantrag/ingest/` | Offline ingestion: sources, fetch, extract, chunking, reports. |
 
-The MCP layer only depends on the small `ChatCompleter` protocol
-(`complete(prompt, *, system=None) -> str`), so the HTTP client can be swapped
-or mocked without touching the tool handler.
-
----
+The retrieval layer only depends on small protocols (an embedder, a chat
+completer), so either side can be swapped or mocked without touching the
+service. That is what keeps the test suite offline.
 
 ## Knowledge-base ingestion (offline)
 
@@ -100,7 +135,7 @@ README.
 ## Installation
 
 ```bash
-cd /data/projects/proj26/Cloud_project_clean
+# from the repository root
 
 # with uv (creates .venv and installs the project in editable mode)
 uv sync --extra dev
@@ -173,7 +208,7 @@ Add to your client configuration (`claude_desktop_config.json`):
     "quantrag": {
       "command": "uv",
       "args": [
-        "--directory", "/data/projects/proj26/Cloud_project_clean",
+        "--directory", "/path/to/quantrag-rag",
         "run", "quantrag"
       ],
       "env": {
@@ -191,7 +226,7 @@ Add to your client configuration (`claude_desktop_config.json`):
 {
   "mcpServers": {
     "quantrag": {
-      "command": "/data/projects/proj26/Cloud_project_clean/.venv/bin/python",
+      "command": "/path/to/quantrag-rag/.venv/bin/python",
       "args": ["-m", "quantrag"],
       "env": {
         "OPENROUTER_API_KEY": "sk-or-...",
@@ -265,36 +300,61 @@ message and that the API key never appears on stdout or stderr.
 ## Project layout
 
 ```
-Cloud_project_clean/
-├── .env.example           # placeholder configuration
-├── .gitignore
+quantrag-rag/
+├── .env.example               # placeholder configuration
+├── Dockerfile                 # two-stage image: REST + MCP, prebuilt index
 ├── pyproject.toml
 ├── README.md
+├── RETRIEVER_HANDOFF.md
+├── data/
+│   ├── quant_finance_kb_cleaned.csv      # source list
+│   ├── quant_finance_50_new_sources.csv
+│   ├── manual_sources.csv
+│   ├── manual/README.md
+│   └── index/                 # manifest, chunks, vectors, embedder
+├── docs/
+│   ├── corpus.md
+│   └── phase1_audit.md
+├── scripts/
+│   ├── build_ground_truth.py
+│   ├── evaluate_retrieval.py
+│   └── try_rag.py
 ├── src/quantrag/
-│   ├── __init__.py
-│   ├── __main__.py        # python -m quantrag
-│   ├── config.py          # environment/.env configuration
-│   ├── errors.py          # error types + redaction
-│   ├── openrouter.py      # httpx Chat Completions client
-│   └── server.py          # FastMCP server + ask_quant_question
+│   ├── api.py                 # FastAPI app
+│   ├── server.py              # MCP server
+│   ├── service.py             # shared retrieval + answering pipeline
+│   ├── rag.py                 # prompt, grounding, citations
+│   ├── hybrid_retriever.py    # vector + BM25 + hybrid
+│   ├── bm25.py
+│   ├── retriever.py
+│   ├── embeddings.py
+│   ├── local_embeddings.py
+│   ├── index_build.py
+│   ├── context.py
+│   ├── formula.py
+│   ├── evaluation.py
+│   ├── config.py
+│   ├── errors.py
+│   ├── openrouter.py
+│   ├── providers/
+│   └── ingest/
 └── tests/
-    ├── conftest.py
-    ├── test_config.py
-    ├── test_errors.py
-    ├── test_openrouter.py
-    ├── test_server.py
-    ├── test_integration_stdio.py
-    └── test_smoke_openrouter.py   # opt-in live test (QUANTRAG_SMOKE=1)
 ```
 
----
+## Limitations
 
-## Limitations (intentional for this milestone)
-
-* No RAG yet: no document ingestion, embeddings, vector database or citations.
-* No authentication/authorization and no cloud deployment; stdio + local `.env` only.
-* No streaming, tool-calling or multi-turn conversation state in the upstream request.
-* The model id must exist on your OpenRouter account — this project does not
-  provision or assume any particular model.
+* The index committed here was built with the offline TF-IDF embedder, not a
+  neural one. It is a working baseline, not the best retrieval this corpus can
+  give; rebuilding with `--embedder openrouter` needs an OpenRouter key and
+  costs embedding calls.
+* No streaming, tool-calling or multi-turn conversation state in the upstream
+  request.
+* The model id must exist on your OpenRouter account. This project does not
+  provision or assume a particular model.
 * The upstream request has a single system prompt; prompt versioning is not
-  implemented yet.
+  implemented.
+* Authentication is a static list of keys in `QUANTRAG_API_KEYS`. There are no
+  per-user accounts, quotas or rotation.
+* Licences of the crawled sources have not been checked, so the corpus is
+  treated as a build artefact rather than something redistributed (see
+  `docs/corpus.md`).
