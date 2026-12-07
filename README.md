@@ -1,3 +1,11 @@
+## Team
+
+Four-person team project: Akram Ehab Abdelhakam, Youssef Magdy, Ahmed Abdelfattah and Soliman Alamary.
+
+My part was the retrieval pipeline, and I produced the team's presentation and report.
+
+---
+
 # QuantRAG
 
 **Milestone 1** — a minimal, working MCP server that exposes an LLM (hosted on
